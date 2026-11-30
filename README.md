@@ -1,7 +1,7 @@
 # wabhoa — Western Alliance Bank HOA payment portal CLI
 
-[![CI](https://github.com/piekstra/westernalliancebank-hoa-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/piekstra/westernalliancebank-hoa-cli/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/piekstra/westernalliancebank-hoa-cli?sort=semver)](https://github.com/piekstra/westernalliancebank-hoa-cli/releases)
+[![CI](https://github.com/property-toolbelt/westernalliancebank-hoa-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/property-toolbelt/westernalliancebank-hoa-cli/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/property-toolbelt/westernalliancebank-hoa-cli?sort=semver)](https://github.com/property-toolbelt/westernalliancebank-hoa-cli/releases)
 [![license](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](#license)
 
 Read your HOA assessment account from the command line: properties and
@@ -22,7 +22,7 @@ portal *can* do that this CLI deliberately doesn't.
 
 ```console
 # from source (recent stable Rust; MSRV 1.89)
-$ cargo install --git https://github.com/piekstra/westernalliancebank-hoa-cli --locked
+$ cargo install --git https://github.com/property-toolbelt/westernalliancebank-hoa-cli --locked
 $ make install        # cargo install --locked --path . --force
 ```
 
