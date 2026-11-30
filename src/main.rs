@@ -24,7 +24,7 @@ use wabhoa::commands::{
 use wabhoa::config::{self, Config, KEYCHAIN_ACCOUNT, SESSION_ACCOUNT};
 
 const BIN: &str = "wabhoa";
-const REPO: &str = "piekstra/westernalliancebank-hoa-cli";
+const REPO: &str = "property-toolbelt/westernalliancebank-hoa-cli";
 
 /// Western Alliance Bank HOA assessment portal from the command line —
 /// properties, balances, payment history, and schedules. Read-only. Unofficial.
