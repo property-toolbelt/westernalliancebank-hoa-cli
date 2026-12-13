@@ -232,11 +232,21 @@ impl Portal {
             };
         }
         if !status.is_success() {
-            return Err(Unsigned::untried(CliError::Upstream(format!(
+            let e = CliError::Upstream(format!(
                 "login returned HTTP {}{}",
                 status.as_u16(),
                 body_hint(&text)
-            ))));
+            ));
+            // Refused before the application read the form, or a gateway's answer:
+            // nothing was judged. Any other error status, a 500 above all, came after
+            // the portal read the password, which it may have counted.
+            return match matches!(status.as_u16(), 400 | 403 | 404 | 429 | 502 | 503 | 504) {
+                true => Err(Unsigned::untried(e)),
+                false => {
+                    let why = Why::OutcomeUnknown;
+                    Err(Unsigned::because(why, e.because(why.reason())))
+                }
+            };
         }
         Ok(())
     }
@@ -729,7 +739,20 @@ mod tests {
             answer("401 Unauthorized", expired),
             Some(Some(Why::NeedsPerson))
         );
-        assert_eq!(answer("503 Service Unavailable", "busy"), Some(None));
+        for status in [
+            "503 Service Unavailable",
+            "502 Bad Gateway",
+            "429 Too Many Requests",
+        ] {
+            assert_eq!(answer(status, "busy"), Some(None), "{status}");
+        }
+        for status in ["500 Internal Server Error", "501 Not Implemented"] {
+            assert_eq!(
+                answer(status, "oops"),
+                Some(Some(Why::OutcomeUnknown)),
+                "{status}"
+            );
+        }
     }
 
     /// Every one of these is a response shape observed from the live portal on

@@ -39,6 +39,15 @@ pub struct Account<'a> {
 
 /// Seconds since 1970.
 pub fn now() -> u64 {
+    // The tests' clock, to reach the pause after an unknown outcome; in a build with the
+    // feature `test-keys` alone, which no release has.
+    #[cfg(feature = "test-keys")]
+    if let Some(t) = std::env::var("WABHOA_TEST_NOW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return t;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())

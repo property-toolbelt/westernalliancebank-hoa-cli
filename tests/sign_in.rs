@@ -239,6 +239,23 @@ impl Home {
         self.read_as("home")
     }
 
+    /// A read as `home` at `now`, Unix seconds, on the tests' clock.
+    fn read_at(&self, now: u64) -> (i32, String) {
+        let out = Command::cargo_bin("wabhoa")
+            .unwrap()
+            .current_dir(self.dir.path())
+            .env("HOME", self.dir.path())
+            .env("XDG_CONFIG_HOME", self.dir.path())
+            .env("WABHOA_TEST_KEYS", "1")
+            .env("WABHOA_TEST_NOW", now.to_string())
+            .args(["--profile", "home", "--json", "profile"])
+            .assert();
+        let out = out.get_output();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        let reason = v["error"]["reason"].as_str().unwrap_or("").to_string();
+        (out.status.code().unwrap(), reason)
+    }
+
     fn status(&self) -> Value {
         let out = self.wabhoa(&["--profile", "home", "--json", "auth", "status"]);
         serde_json::from_slice(&out.get_output().stdout).unwrap()
@@ -588,4 +605,23 @@ fn the_documented_way_back_keeps_the_profiles() {
     sh(back);
     assert_eq!(home.config(), with_profiles);
     assert_eq!(home.read().0, 0);
+}
+
+/// A try without an answer allows one more after 15 minutes, and none after a second.
+#[test]
+fn an_unknown_outcome_gets_one_more_try_after_the_pause_then_none() {
+    let portal = Portal::start(Answer::Hang);
+    let home = Home::adopted(&portal);
+    let t = 1_900_000_000;
+    let unknown = "password_outcome_unknown".to_string();
+    assert_eq!(home.read_at(t), (5, unknown.clone()));
+    assert_eq!(home.read_at(t + 60), (3, unknown.clone()));
+    assert_eq!(home.read_at(t + 14 * 60), (3, unknown.clone()));
+    assert_eq!(portal.sent(), 1);
+    assert_eq!(home.read_at(t + 16 * 60), (5, unknown.clone()));
+    assert_eq!(portal.sent(), 2);
+    for later in [t + 40 * 60, t + 400 * 86_400] {
+        assert_eq!(home.read_at(later), (3, unknown.clone()));
+    }
+    assert_eq!(portal.sent(), 2);
 }

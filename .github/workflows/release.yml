@@ -56,7 +56,9 @@ jobs:
             macOS) b=target/aarch64-apple-darwin/release/wabhoa ;;
             *) b=target/x86_64-unknown-linux-gnu/release/wabhoa ;;
           esac
-          if grep -aq WABHOA_TEST_KEYS "$b"; then echo "::error::the shipped binary holds WABHOA_TEST_KEYS"; exit 1; fi
+          for v in WABHOA_TEST_KEYS WABHOA_TEST_NOW; do
+            if grep -aq "$v" "$b"; then echo "::error::the shipped binary holds $v"; exit 1; fi
+          done
           "$b" --version
           "$b" info > /dev/null
           XDG_CONFIG_HOME="$(mktemp -d)"

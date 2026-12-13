@@ -69,6 +69,7 @@ endef
 SMOKE_ENV = HOME=$(CURDIR)/target/smoke/home XDG_CONFIG_HOME=$(CURDIR)/target/smoke/config
 smoke: release
 	@! grep -aq WABHOA_TEST_KEYS target/release/$(BIN)
+	@! grep -aq WABHOA_TEST_NOW target/release/$(BIN)
 	$(SMOKE_ENV) ./target/release/$(BIN) --version
 	$(SMOKE_ENV) ./target/release/$(BIN) --help > /dev/null
 	$(SMOKE_ENV) ./target/release/$(BIN) info > /dev/null
