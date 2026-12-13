@@ -26,14 +26,13 @@ serde = { version = "1", features = ["derive"] }
 # preserve_order keeps DTO fields and table columns in the order the code
 # builds them, rather than alphabetized by serde_json's default BTreeMap.
 serde_json = { version = "1", features = ["preserve_order"] }
-pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0", features = ["reqwest"] }
-pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-http = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-scrape = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
+pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0", features = ["reqwest"] }
+pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-scrape = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "cookies", "rustls-tls"] }
 
 [dev-dependencies]
