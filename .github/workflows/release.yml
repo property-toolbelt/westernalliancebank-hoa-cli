@@ -27,8 +27,12 @@ jobs:
             name: linux x86_64
             targets: "x86_64-unknown-linux-gnu"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - name: Install Linux build deps
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
@@ -40,8 +44,28 @@ jobs:
             tar -C "target/$t/release" -czf "wabhoa-$t.tar.gz" wabhoa
             shasum -a 256 "wabhoa-$t.tar.gz" > "wabhoa-$t.tar.gz.sha256"
           done
+      # A binary that builds and then fails at startup is not published. The
+      # shipped binary has no tests' key store (the cargo feature `test-keys` is
+      # off), so this runs only what exits before any key is read: an account
+      # command without --profile is exit 2. The x86_64 macOS slice cannot run
+      # on the arm64 runner.
+      - name: Run what this runner can run
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            macOS) b=target/aarch64-apple-darwin/release/wabhoa ;;
+            *) b=target/x86_64-unknown-linux-gnu/release/wabhoa ;;
+          esac
+          if grep -aq WABHOA_TEST_KEYS "$b"; then echo "::error::the shipped binary holds WABHOA_TEST_KEYS"; exit 1; fi
+          "$b" --version
+          "$b" info > /dev/null
+          XDG_CONFIG_HOME="$(mktemp -d)"
+          HOME="$XDG_CONFIG_HOME/home"
+          export HOME XDG_CONFIG_HOME
+          set +e; "$b" summary --json > /dev/null 2>&1; code=$?; set -e
+          test "$code" -eq 2
       - name: Upload to release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             wabhoa-*.tar.gz

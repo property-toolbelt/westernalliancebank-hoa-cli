@@ -1,16 +1,51 @@
 //! Offline black-box tests: the command surface, the error contract, and the
-//! exit codes. Nothing here touches the network or the keychain.
+//! exit codes. Nothing here touches the network or the keychain: every run has a
+//! home of its own, with one profile, `home`, and the tests' key store in files.
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
 
+/// One home for the whole run, with the profile `home` and nothing signed in.
+fn home() -> &'static PathBuf {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap().keep();
+        bare(&dir)
+            .args(["profiles", "add", "home"])
+            .assert()
+            .success();
+        dir
+    })
+}
+
+fn bare(dir: &std::path::Path) -> Command {
+    let mut cmd = Command::cargo_bin("wabhoa").expect("binary builds");
+    cmd.env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("WABHOA_TEST_KEYS", "1")
+        .env_remove("WABHOA_USERNAME")
+        .current_dir(dir);
+    cmd
+}
+
 fn wabhoa() -> Command {
-    Command::cargo_bin("wabhoa").expect("binary builds")
+    bare(home())
+}
+
+/// For a command that reads an account: its profile, which has no sign-in.
+fn as_home() -> Command {
+    let mut cmd = wabhoa();
+    cmd.args(["--profile", "home"]);
+    cmd
 }
 
 /// Every top-level command, for the help-tree walk below.
 const COMMANDS: &[&str] = &[
     "auth",
+    "profiles",
     "config",
     "summary",
     "properties",
@@ -171,7 +206,7 @@ fn no_color_in_the_environment_never_fails_a_command() {
 
 #[test]
 fn an_inverted_date_range_is_rejected_without_a_session() {
-    wabhoa()
+    as_home()
         .args([
             "payments",
             "list",
@@ -187,7 +222,7 @@ fn an_inverted_date_range_is_rejected_without_a_session() {
 
 #[test]
 fn a_non_iso_date_is_rejected_without_a_session() {
-    wabhoa()
+    as_home()
         .args(["payments", "list", "--start", "06/01/2026"])
         .assert()
         .code(2)
@@ -196,7 +231,7 @@ fn a_non_iso_date_is_rejected_without_a_session() {
 
 #[test]
 fn malformed_api_data_is_rejected_without_a_session() {
-    wabhoa()
+    as_home()
         .args(["api", "/DashboardContent", "--data", "{not json"])
         .assert()
         .code(2)
@@ -214,7 +249,7 @@ fn api_refuses_to_post_to_a_write_endpoint() {
         // Casing must not be a bypass.
         "/payment/submittpayment",
     ] {
-        wabhoa()
+        as_home()
             .args(["api", path, "--data", "{}"])
             .assert()
             .code(6)
@@ -228,11 +263,17 @@ fn api_refuses_to_post_to_a_write_endpoint() {
 /// pointing at the old name.
 #[test]
 fn error_messages_only_reference_real_commands() {
+    let home = ["--profile", "home"];
     let cases: Vec<Vec<&str>> = vec![
-        vec!["api", "/Payment/SubmittPayment", "--data", "{}"],
-        vec!["payments", "list", "--start", "06/01/2026"],
+        [
+            &home[..],
+            &["api", "/Payment/SubmittPayment", "--data", "{}"],
+        ]
+        .concat(),
+        [&home[..], &["payments", "list", "--start", "06/01/2026"]].concat(),
         vec!["config", "set", "nope", "x"],
-        vec!["api", "/DashboardContent", "--data", "{oops"],
+        [&home[..], &["api", "/DashboardContent", "--data", "{oops"]].concat(),
+        vec!["summary"],
     ];
     for args in cases {
         let out = wabhoa().args(&args).assert().failure();
@@ -243,7 +284,8 @@ fn error_messages_only_reference_real_commands() {
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '-')
                 .collect();
-            if suggested.is_empty() {
+            // A flag (`wabhoa --profile <NAME> …`) is no command.
+            if suggested.is_empty() || mention.starts_with('-') {
                 continue;
             }
             assert!(
@@ -259,20 +301,20 @@ fn error_messages_only_reference_real_commands() {
 /// can't stream a batch to stdout, and neither can naming no id at all.
 #[test]
 fn documents_download_argument_errors_need_no_session() {
-    wabhoa()
+    as_home()
         .args(["documents", "download"])
         .assert()
         .code(2)
         .stderr(predicate::str::contains("documents list"));
 
-    wabhoa()
+    as_home()
         .args(["documents", "download", "--all", "-o", "-"])
         .assert()
         .code(2)
         .stderr(predicate::str::contains("stdout"));
 
     // `--json` and `-o -` would both take stdout; refusing costs no session.
-    wabhoa()
+    as_home()
         .args(["documents", "download", "9001.pdf", "-o", "-", "--json"])
         .assert()
         .code(2)
@@ -295,7 +337,7 @@ fn documents_download_has_a_get_alias() {
 #[test]
 fn statements_is_kept_as_an_alias_for_documents() {
     // `statements download` with no id hits the same pre-session usage error.
-    wabhoa()
+    as_home()
         .args(["statements", "download"])
         .assert()
         .code(2)
@@ -329,7 +371,7 @@ fn config_path_resolves_without_a_session() {
 
 #[test]
 fn api_refuses_a_plain_http_url_before_the_keychain() {
-    wabhoa()
+    as_home()
         .args(["api", "http://pay.example.invalid/DashboardContent"])
         .assert()
         .code(2)
@@ -343,4 +385,44 @@ fn config_set_refuses_a_base_url_off_https() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("only https is allowed"));
+}
+
+/// Every command that reads an account names a profile; without one it is exit 2,
+/// before any keychain read or request, and the error lists the profiles.
+#[test]
+fn an_account_command_without_a_profile_is_a_usage_error() {
+    for args in [
+        &["summary"][..],
+        &["properties", "list"],
+        &["payments", "list"],
+        &["scheduled", "list"],
+        &["methods", "list"],
+        &["notifications", "list"],
+        &["documents", "list"],
+        &["profile"],
+        &["api", "/DashboardContent"],
+        &["auth", "login"],
+        &["auth", "status"],
+        &["auth", "logout"],
+        &["auth", "retry", "--force"],
+        &["auth", "set-credential", "--stdin"],
+        &["auth", "key"],
+        &["config", "set", "username", "you@example.com"],
+    ] {
+        let out = wabhoa().args(["--json"]).args(args).assert().code(2);
+        let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(v["error"]["reason"], "profile_required", "{args:?}");
+        let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+        assert!(said.contains("home"), "{args:?}: {said}");
+    }
+    for args in [
+        &["profiles", "list"][..],
+        &["info"],
+        &["writes"],
+        &["config", "path"],
+        &["config", "show"],
+        &["--version"],
+    ] {
+        wabhoa().args(args).assert().success();
+    }
 }

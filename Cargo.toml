@@ -1,6 +1,6 @@
 [package]
 name = "westernalliancebank-hoa-cli"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Western Alliance Bank HOA assessment payment portal from the command line — Keychain-secured, agent-friendly. Read-only. Unofficial."
@@ -18,6 +18,18 @@ path = "src/lib.rs"
 [[bin]]
 name = "wabhoa"
 path = "src/main.rs"
+
+[features]
+# The black-box tests' keychain in files. Never in a release.
+test-keys = []
+
+[[test]]
+name = "sign_in"
+required-features = ["test-keys"]
+
+[[test]]
+name = "cli_surface"
+required-features = ["test-keys"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
@@ -38,6 +50,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+tempfile = "3"
 
 [profile.release]
 strip = true

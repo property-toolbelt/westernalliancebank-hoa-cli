@@ -1,8 +1,10 @@
 //! Non-secret settings (`~/.config/wabhoa/config.json`).
 //!
-//! The portal password and the cached session cookies live in the OS keychain
-//! (service `piekstra.wabhoa`), never here.
+//! The portal password and the cached session cookies are never here: see
+//! [`crate::credentials`].
 
+use pk_cli_config::profile::{Profiles, StoredProfile};
+use pk_cli_core::CliError;
 use serde::{Deserialize, Serialize};
 
 /// The Western Alliance Bank community-association payment portal.
@@ -12,21 +14,15 @@ use serde::{Deserialize, Serialize};
 /// it is expected to work — hence the setting.
 pub const DEFAULT_BASE_URL: &str = "https://pay.westernalliancebank.com";
 
-/// Keychain account the portal password is stored under.
-pub const KEYCHAIN_ACCOUNT: &str = "password";
-
-/// Keychain account for the cached session cookie bundle. Portal reads
-/// authenticate with these cookies alone, so caching them is what lets
-/// ordinary commands run without re-sending the password every time.
-pub const SESSION_ACCOUNT: &str = "session";
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     /// Override the portal base URL (default [`DEFAULT_BASE_URL`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
 
-    /// Portal login email (identity label only; secrets stay in the keychain).
+    /// The portal login email from before profiles. It is the one of the profile that
+    /// adopted that sign-in, and is kept as that one's, since the release before
+    /// profiles reads it with the same password. No other profile reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
 
@@ -40,6 +36,19 @@ pub struct Config {
     /// only leave the keychain when you say so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_login: Option<bool>,
+
+    /// The profiles, one for each portal login. Everything above but `username` is
+    /// shared by all.
+    #[serde(default, skip_serializing_if = "Profiles::is_empty")]
+    pub profiles: Profiles,
+}
+
+/// What the config keeps for one profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Settings {
+    /// The portal login email, an identity label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
 
 impl Config {
@@ -49,13 +58,15 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
     }
 
-    /// Resolve the login email: config, then `$WABHOA_USERNAME`.
-    pub fn username(&self) -> Option<String> {
-        self.username.clone().or_else(|| {
-            std::env::var("WABHOA_USERNAME")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
+    /// The login email `profile` signs in with: its own, or the one from before
+    /// profiles where it adopted that sign-in. No variable supplies one.
+    pub fn username(&self, profile: &StoredProfile) -> Result<Option<String>, CliError> {
+        let own: Settings = self.profiles.settings(profile.name())?;
+        let earlier = || {
+            let adopted = profile.legacy_credential().is_some();
+            self.username.clone().filter(|_| adopted)
+        };
+        Ok(own.username.or_else(earlier))
     }
 
     /// Whether to re-authenticate automatically on session expiry.

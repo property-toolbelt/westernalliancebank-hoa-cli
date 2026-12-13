@@ -30,35 +30,65 @@ Prebuilt tarballs ship with each release; `wabhoa self-update` pulls the latest.
 
 ## Quick start
 
+Each portal login is a **profile**. Every command that reads an account names one
+with `--profile <NAME>`; no variable or setting picks one.
+
 ```console
-$ wabhoa config set username you@example.com
-$ wabhoa auth login          # prompts for your portal password
-$ wabhoa summary
+$ wabhoa profiles add home
+$ wabhoa config set username you@example.com --profile home
+$ wabhoa auth login --profile home         # prompts for your portal password
+$ wabhoa summary --profile home
 ```
 
-`auth login` stores your password in the OS keychain and caches the portal
-session there too. Later commands reuse the session.
+`auth login` stores the password in the OS keychain, encrypted under a key kept
+there, and keeps the portal session beside it. Later commands reuse the session.
+
+**Upgrading from 0.3.x:** run `wabhoa profiles adopt <NAME>` once. The password
+and the session stay in their keychain items and the username in `config.json`,
+where 0.3.x finds them. Then run `wabhoa auth key --profile <NAME>` at the screen
+and answer each keychain dialog with Always Allow, so that no run nobody watches
+meets one. `$WABHOA_USERNAME` is no longer read. The [CHANGELOG](CHANGELOG.md) has
+the way back.
 
 **The portal expires sessions within a day.** Rather than making you re-run
-`auth login` most mornings, commands re-authenticate automatically from the
-stored password and retry once — announced on stderr, never silently:
+`auth login` most mornings, commands sign in again with the stored password,
+once in the run, and retry — announced on stderr, never silently:
 
 ```console
-$ wabhoa summary
+$ wabhoa summary --profile home
 session expired — re-authenticating as you@example.com
 Properties:
 ...
 ```
 
-Turn it off with `wabhoa config set auto_login false`, and expired sessions go
-back to exiting 3 with instructions. Recovery is attempted **at most once** per
-command, so a portal that keeps rejecting can't turn into a login loop.
+Turn it off with `wabhoa config set auto_login false`: an expired session then
+sends nothing and exits 3 with the login command. Two commands that find the
+session expired at once send the password once.
 
-To load the password from a password manager instead of typing it:
+**A password the portal did not take is not sent again.** What came of each try
+is kept beside the password. After the portal refuses it, says the account is
+locked, or asks for a new password, every later command stops before it sends
+anything (exit 3; `password_refused`, `account_locked` or `password_needs_person`
+as the JSON error's `reason`), since each failed sign-in counts toward the
+account's lock. A try with no answer allows one more after 15 minutes. Then:
+
+```console
+$ wabhoa auth status --profile home                 # shows password_block
+$ wabhoa auth login --overwrite --profile home      # another password
+$ wabhoa auth retry --profile home                  # the same one, once more (asks first)
+```
+
+A keychain read without a terminal ends after 60 seconds with exit 3
+(`key_not_read`): answer the dialog, or run `wabhoa auth key --profile <NAME>` at
+the screen; do not run the command again at once, since each run raises another
+dialog. `WABHOA_KEYCHAIN_WAIT` sets another wait in seconds.
+
+To load the password from a password manager instead of typing it (this sends
+nothing; the next read is its first try):
 
 ```console
 $ op read 'op://Private/pay.westernalliancebank.com/password' \
-    | wabhoa auth set-credential --stdin --overwrite
+    | wabhoa auth set-credential --stdin --overwrite --profile home
 ```
 
 There is no two-factor step — the portal doesn't have one.
@@ -74,8 +104,11 @@ $ wabhoa config set base_url https://pay.allianceassociationbank.com
 
 ## Commands
 
+Every command below that reads an account takes `--profile <NAME>`:
+
 ```console
-wabhoa summary                        # balances, schedules, recent payments
+wabhoa profiles list | add | rename | remove | adopt | leftovers
+wabhoa summary --profile <NAME>       # balances, schedules, recent payments
 wabhoa properties list                # properties, with association + account IDs
 wabhoa properties get <id>            # one property, incl. published balance
 wabhoa payments list                  # payment history, newest first
@@ -90,9 +123,10 @@ wabhoa documents list                 # statement packets, if published (alias: 
 wabhoa documents download <id> -o PATH    # one statement's PDF
 wabhoa documents download --all -o DIR    # every published statement
 wabhoa profile                        # the account holder on file
-wabhoa writes                         # portal writes this CLI does NOT do
 wabhoa api <path> [--data JSON] [--raw]   # raw passthrough
-wabhoa auth login | status | logout | set-credential
+wabhoa auth login | status | retry | logout | set-credential | key --profile <NAME>
+wabhoa auth reset                     # for a lost vault key: every profile's sign-in goes
+wabhoa writes                         # portal writes this CLI does NOT do (no profile)
 wabhoa config path | show | set <k> <v> | unset <k>
 wabhoa self-update [--check] [-y]
 wabhoa completions <shell>
@@ -104,7 +138,7 @@ Every command takes `--json`. `list` subcommands alias to `ls`.
 ## Examples
 
 ```console
-$ wabhoa summary
+$ wabhoa summary --profile home
 Properties:
 ADDRESS | ASSOCIATION_ID | ACCOUNT_NUMBER | BALANCE_PUBLISHED
 1 Sample St | SA | 222222 | false
@@ -120,14 +154,14 @@ PAYMENT_DATE | PROPERTY | AMOUNT | STATUS
 ```
 
 ```console
-$ wabhoa payments list --limit 2
+$ wabhoa payments list --limit 2 --profile home
 PAYMENT_DATE | PROPERTY | AMOUNT | STATUS | TYPE | TRANSACTION_NUMBER
 2026-08-01 | 1 Sample St | 100.0 | Processed | ECheck | 10000001
 2026-07-01 | 1 Sample St | 100.0 | Processed | ECheck | 10000002
 ```
 
 ```console
-$ wabhoa --json payments get 10000001
+$ wabhoa --json --profile home payments get 10000001
 {
   "schema": "payment/v1",
   "transaction_number": "10000001",
@@ -151,14 +185,14 @@ drives wabhoa the same way it drives the other family CLIs. The old spelling
 `statements` stays as an alias.
 
 ```console
-$ wabhoa documents list
+$ wabhoa documents list --profile home
 DATE       | NAME                   | AMOUNT | ID
 2026-01-15 | January 2026 Statement | 100.0  | 9001_SA_222222_2026-01_statement.pdf
 
-$ wabhoa documents download 9001_SA_222222_2026-01_statement.pdf
+$ wabhoa documents download 9001_SA_222222_2026-01_statement.pdf --profile home
 Saved January 2026 Statement → 2026-01-15 January_2026_Statement.pdf (12345 bytes)
 
-$ wabhoa documents download --all -o ~/Documents/hoa-statements/
+$ wabhoa documents download --all -o ~/Documents/hoa-statements/ --profile home
 ```
 
 `-o PATH` writes to a file (or a directory, which gets the derived name
@@ -186,7 +220,7 @@ case the portal reports `0`, which reads as "paid up" but means "not published".
 `wabhoa` reports `balance_published: false` and **omits** the balance instead:
 
 ```console
-$ wabhoa properties get 1111111
+$ wabhoa properties get 1111111 --profile home
 ...
 balance_published: false
 ```
@@ -200,12 +234,15 @@ appear alongside it.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `username` | — | Portal login email. Also read from `$WABHOA_USERNAME`. |
-| `base_url` | `https://pay.westernalliancebank.com` | For the other banks on this platform. Must be `https`; plain `http` works only to this machine, and anything else is refused with exit 2. Set it to the host that answers the login: the login refuses a redirect to another host, with exit 5. |
-| `auto_login` | `true` | Re-authenticate automatically when the portal expires the session. |
+| `username` | — | The profile's portal login email, with `--profile` (`config set username <EMAIL> --profile <NAME>`). |
+| `base_url` | `https://pay.westernalliancebank.com` | Shared by every profile. For the other banks on this platform. Must be `https`; plain `http` works only to this machine, and anything else is refused with exit 2. Set it to the host that answers the login: the login refuses a redirect to another host, with exit 5. |
+| `auto_login` | `true` | Shared. Sign in again with the stored password when the portal expires the session. A password the portal refused is never sent again either way. |
 
-Secrets never land here. The password and the cached session live in the OS
-keychain under service `piekstra.wabhoa`, accounts `password` and `session`.
+The profiles are in the same file, under `profiles`. Secrets never land here:
+each profile's password and session are in the vault, encrypted under a key in
+the OS keychain (service `piekstra.wabhoa`); the adopted profile keeps them in the
+items `password` and `session` of that service, where 0.3.x reads them. A
+top-level `username` is the adopted profile's.
 
 ## Exit codes
 
@@ -213,17 +250,17 @@ keychain under service `piekstra.wabhoa`, accounts `password` and `session`.
 | --- | --- |
 | 0 | Success |
 | 1 | Keychain or unclassified failure |
-| 2 | Usage error |
-| 3 | Auth required or session expired — run `wabhoa auth login` |
+| 2 | Usage error, including no, an unknown or a malformed `--profile` |
+| 3 | Auth required or session expired — run `wabhoa auth login --profile <NAME>`; a stored password not sent again; a keychain read not answered |
 | 4 | Not found |
-| 5 | Portal/network failure |
+| 5 | Portal/network failure; the config lock held for 10 s |
 | 6 | Refused: a write was requested of a read-only CLI |
 
 ## Development
 
 ```console
 $ make verify     # fmt-check + clippy -D warnings + tests + smoke — the CI gate
-$ make test       # unit + integration; fully offline, no network or keychain
+$ make test       # unit + integration with the feature `test-keys`; offline, the keychain in files
 $ make dev        # debug build, re-signed so keychain grants survive rebuilds
 ```
 

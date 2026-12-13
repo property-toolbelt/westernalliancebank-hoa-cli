@@ -20,7 +20,8 @@ portal's own front end calls, mapped by watching its traffic and reading its
 
 ```console
 make verify     # fmt-check + clippy -D warnings + tests + smoke — the CI gate
-make test       # unit + integration (fully offline; no network, no creds)
+make test       # unit + integration with `test-keys` (offline; keychain in files,
+                #   a portal of the test's own on 127.0.0.1 in tests/sign_in.rs)
 make dev        # debug build, re-signed so keychain grants survive rebuilds
 cargo run -- summary
 ```
@@ -32,8 +33,12 @@ Run `make verify` before considering a change done — it's exactly what CI runs
 - `src/lib.rs` — module root. Modules are public so integration tests can drive
   the parsers directly; `main.rs` is a thin clap shell over them.
 - `src/main.rs` — command tree, login flow, exit-code mapping.
-- `src/client.rs` — the HTTP client: cookie session, login, rotation write-back,
-  and the redirect-means-expired detection. Its module doc explains the auth
+- `src/client.rs` — the HTTP client: cookie session, the login and what its
+  answer says of the password, and the redirect-means-expired detection.
+- `src/account.rs` — one profile's sign-in as a command uses it: the session,
+  rotation write-back, and `Account::send`.
+- `src/credentials.rs`, `src/profiles.rs`, `src/auth.rs` — where sign-ins are
+  kept, `wabhoa profiles`, and `wabhoa auth`. Its module doc explains the auth
   model.
 - `src/parse.rs` — page/JSON → flat DTOs. **The interesting logic lives here**,
   because the portal has no API contract, only markup that can drift. The HTML
@@ -62,8 +67,16 @@ Run `make verify` before considering a change done — it's exactly what CI runs
   for confirmation, require `--force` non-interactively (exit 6 otherwise), be
   removed from `src/writes.rs`, and this section must stop saying "read-only" —
   as must the README's second paragraph and `writes.rs`'s module doc.
+- **Profiles.** Every command that touches an account takes `--profile <NAME>`
+  (cli-common DESIGN.md §2.5); no variable or setting picks one. `src/credentials.rs`
+  is where each profile's password, session and record are kept; the adopted one
+  keeps the keychain items `password` and `session` of `piekstra.wabhoa`.
+- **One place sends a password:** `Account::send` (`src/account.rs`), under the
+  refresh lock, through `pk_cli_auth::password_guard::send_password`. A refused
+  password is not sent again until a person acts. Never add another path; the
+  login post is never retried.
 - **Secrets** come from the OS keychain or stdin — never argv, never logs, never
-  a file in the repo. Service `piekstra.wabhoa`, accounts `password`, `session`.
+  a file in the repo.
 - **Dates** are ISO `YYYY-MM-DD` at the CLI boundary, converted in `dates.rs`.
   Never surface the portal's `MM/DD/YYYY` or `/Date(…)/` in a flag or a DTO.
 - **Parsers must be total.** A portal redesign should empty a table, not panic.
@@ -77,10 +90,9 @@ Run `make verify` before considering a change done — it's exactly what CI runs
   `balance_published: false`; `parse::properties` drops `attr_Balance` for the
   same reason. Do not "restore the missing balance column" — printing `0.00`
   there tells the user they owe nothing, which may be false.
-- **Reads go through `Ctx::read`, not `Ctx::client`.** That is what wraps them
-  in `pk_cli_auth::reauth::with_reauth`, so a lapsed session is recovered from
-  the stored password instead of failing. A command that calls `client()`
-  directly silently opts out of that. Multi-request commands put **all** their
+- **Reads go through `Ctx::read`.** That is what wraps them in the run's one
+  renewal (`RunRenewal`), so a lapsed session is recovered from the stored
+  password, through `Account::send`, instead of failing. Multi-request commands put **all** their
   reads inside one `read` call — `summary` does — because a session that lapses
   midway would otherwise render a half-empty dashboard that reads as "no data".
   `read` is for reads only: the closure runs twice on the recovery path.
