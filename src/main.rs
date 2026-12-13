@@ -144,6 +144,11 @@ fn main() {
 fn run(cli: &Cli) -> Result<(), CliError> {
     let config = ConfigStore::new(BIN);
     let common = &cli.common;
+    if let (Some(_), Some(command)) = (&cli.profile.profile, profile_free(&cli.command)) {
+        return Err(CliError::Usage(format!(
+            "`{BIN} {command}` acts on no profile, so it takes no --profile"
+        )));
+    }
     let read = |command: &dyn Fn(&Ctx) -> Result<(), CliError>| as_profile(cli, &config, command);
     match &cli.command {
         Command::Auth(AuthCmd::Reset(args)) => reset(common, args, &config),
@@ -206,6 +211,22 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             output::json(&serde_json::to_value(&info).unwrap());
             Ok(())
         }
+    }
+}
+
+/// The command, when it acts on no profile and so refuses `--profile`. `config set|unset`
+/// of a shared key refuses it in [`change`].
+fn profile_free(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Profiles(_) => Some("profiles"),
+        Command::Writes => Some("writes"),
+        Command::SelfUpdate(_) => Some("self-update"),
+        Command::Completions { .. } => Some("completions"),
+        Command::Info => Some("info"),
+        Command::Auth(AuthCmd::Reset(_)) => Some("auth reset"),
+        Command::Config(ConfigCmd::Path) => Some("config path"),
+        Command::Config(ConfigCmd::Show) => Some("config show"),
+        _ => None,
     }
 }
 

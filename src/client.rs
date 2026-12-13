@@ -170,7 +170,9 @@ impl Portal {
     /// - An answer asking for a new password (expired, reset) needs a person.
     /// - No connection is no try. A send that failed after the connection was
     ///   made may have reached the portal: its outcome is unknown.
-    /// - Any other status judges nothing.
+    /// - 400, 403, 404, 429, 502, 503 and 504 judge nothing. Any other error
+    ///   status, a 500 above all, came after the portal read the password: its
+    ///   outcome is unknown.
     pub fn login(&self, username: &str, password: &Secret) -> Result<(), Unsigned> {
         let body = json!({
             "UserName": username,
@@ -198,7 +200,7 @@ impl Portal {
             }
         };
 
-        let status = resp.status();
+        let status = resp.status().as_u16();
         let text = match resp.text() {
             Ok(text) => text,
             Err(e) => {
@@ -212,43 +214,29 @@ impl Portal {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         });
-        let judged = |why: Why, said: &str| {
-            Err(Unsigned::because(
-                why,
-                CliError::Auth(format!("the portal answered the sign-in: {said}"))
-                    .because(why.reason()),
-            ))
-        };
-        let lower = message.as_deref().unwrap_or("").to_lowercase();
-        if lower.contains("expired") || lower.contains("reset your password") {
-            return judged(Why::NeedsPerson, message.as_deref().unwrap_or(""));
-        }
-        if status.as_u16() == 401 {
-            // ServiceStack answers bad credentials with a typed error body.
-            let said = message.as_deref().unwrap_or("invalid username or password");
-            return match lower.contains("lock") {
-                true => judged(Why::Locked, said),
-                false => judged(Why::Refused, said),
-            };
-        }
-        if !status.is_success() {
-            let e = CliError::Upstream(format!(
-                "login returned HTTP {}{}",
-                status.as_u16(),
+        match judge(status, message.as_deref()) {
+            Judged::SignedIn => Ok(()),
+            Judged::Untried => Err(Unsigned::untried(CliError::Upstream(format!(
+                "login returned HTTP {status}{}",
                 body_hint(&text)
-            ));
-            // Refused before the application read the form, or a gateway's answer:
-            // nothing was judged. Any other error status, a 500 above all, came after
-            // the portal read the password, which it may have counted.
-            return match matches!(status.as_u16(), 400 | 403 | 404 | 429 | 502 | 503 | 504) {
-                true => Err(Unsigned::untried(e)),
-                false => {
-                    let why = Why::OutcomeUnknown;
-                    Err(Unsigned::because(why, e.because(why.reason())))
-                }
-            };
+            )))),
+            Judged::Why(why) => {
+                let said = match why {
+                    Why::OutcomeUnknown => {
+                        format!("login returned HTTP {status}{}", body_hint(&text))
+                    }
+                    _ => format!(
+                        "the portal answered the sign-in: {}",
+                        message.as_deref().unwrap_or("invalid username or password")
+                    ),
+                };
+                let e = match why {
+                    Why::OutcomeUnknown => CliError::Upstream(said),
+                    _ => CliError::Auth(said),
+                };
+                Err(Unsigned::because(why, e.because(why.reason())))
+            }
         }
-        Ok(())
     }
 
     // ---- Reads -------------------------------------------------------------
@@ -364,6 +352,37 @@ impl Portal {
             )));
         }
         Ok(text)
+    }
+}
+
+/// What an answer to the login post says of the password.
+#[derive(Debug, PartialEq)]
+enum Judged {
+    SignedIn,
+    /// Not judged: refused before the form was read, or a gateway's answer.
+    Untried,
+    Why(Why),
+}
+
+/// The status rules, and the portal's wording on a `401` alone, in one place: "lock"
+/// is a lock, an expired password or a reset needs a person, any other `401` is a
+/// refusal. 400, 403, 404, 429, 502, 503 and 504 judge nothing, whatever their body
+/// says; any other error status came after the portal read the password.
+fn judge(status: u16, message: Option<&str>) -> Judged {
+    match status {
+        200..=299 => Judged::SignedIn,
+        401 => {
+            let said = message.unwrap_or("").to_lowercase();
+            if said.contains("lock") {
+                Judged::Why(Why::Locked)
+            } else if said.contains("expired") || said.contains("reset your password") {
+                Judged::Why(Why::NeedsPerson)
+            } else {
+                Judged::Why(Why::Refused)
+            }
+        }
+        400 | 403 | 404 | 429 | 502 | 503 | 504 => Judged::Untried,
+        _ => Judged::Why(Why::OutcomeUnknown),
     }
 }
 
@@ -709,6 +728,25 @@ mod tests {
         // Analytics cookies alone are not a session.
         p.seed_bundle("_ga=1; MgmtCoId=7001");
         assert!(p.session_bundle().is_none());
+    }
+
+    /// The wording counts on a `401` alone: a gateway's or a refusal's "expired" is
+    /// no judgment of the password.
+    #[test]
+    fn the_wording_counts_on_a_401_alone() {
+        let expired = Some("Your password has expired");
+        assert_eq!(judge(401, expired), Judged::Why(Why::NeedsPerson));
+        assert_eq!(judge(401, Some("account locked")), Judged::Why(Why::Locked));
+        assert_eq!(
+            judge(401, Some("something else")),
+            Judged::Why(Why::Refused)
+        );
+        for status in [403, 503, 429] {
+            assert_eq!(judge(status, expired), Judged::Untried, "{status}");
+            assert_eq!(judge(status, Some("locked")), Judged::Untried, "{status}");
+        }
+        assert_eq!(judge(200, expired), Judged::SignedIn);
+        assert_eq!(judge(500, expired), Judged::Why(Why::OutcomeUnknown));
     }
 
     /// What each answer to the post says of the password.

@@ -12,6 +12,13 @@
   the screen and answer each keychain dialog with Always Allow. The password and the session
   stay in their keychain items (`piekstra.wabhoa` / `password`, `session`) and the username at
   the top of `config.json`, where 0.3.x finds them.
+- **Callers that pass no `--profile` stop with exit 2 until they do**: the claude-plugins
+  `organize-scans` skill and command (`documents download`, `documents list --json`, `auth
+  login`), and cli-mcp's `wabhoa_cli` when the model gives no profile. Give them theirs before
+  this release replaces 0.3.3 where they run.
+- Profile-free commands refuse `--profile` with exit 2: `profiles`, `writes`, `info`,
+  `completions`, `self-update`, `config path|show`, `auth reset`, and `config set|unset` of
+  `base_url` and `auto_login`.
 - `$WABHOA_USERNAME` is no longer read: `wabhoa config set username <EMAIL> --profile <NAME>`.
 - `auth logout --forget` removes that profile's password, session and record, and keeps the
   config file, which holds the profiles and the shared settings. It used to delete the config.
@@ -27,7 +34,10 @@
   a person acts. Up to now every read of an expired session sent it again, refused or not,
   in every run. A `401` is `password_refused`, or `account_locked` when the portal's message
   says so; a message about an expired password is `password_needs_person`; a send with no
-  answer is `password_outcome_unknown`, which allows one more try after 15 minutes. `auth
+  answer, or a 500 or another error status but 400, 403, 404, 429 and 502-504, is
+  `password_outcome_unknown`, which allows one more try after 15 minutes; so is a password the
+  portal took whose session does not open the payment history. The wording on a `401` alone
+  counts. `auth
   status` has `password_block`.
 - With `auto_login` off an expired session sends nothing at all, and exits 3 with the login
   command.

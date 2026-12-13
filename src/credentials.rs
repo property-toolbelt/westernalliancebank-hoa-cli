@@ -215,7 +215,16 @@ impl Store {
             return Ok(held.map_lost(failed).into_result()?.unwrap_or_default());
         }
         let entry = beside_entry(profile);
-        let beside: Held<Beside> = self.vault.held_json(&entry).map_err(failed)?;
+        let beside: Held<Beside> = match self.vault.held_json(&entry) {
+            // A record that is lost stops what sends the password, and nothing else: a
+            // read with the session sends nothing.
+            Err(e) if need == Need::Session && e.reason() == Some(KEY_UNUSABLE) => Held::Nothing,
+            other => other.map_err(failed)?,
+        };
+        let beside = match (beside, need) {
+            (Held::Lost(_), Need::Session) => Held::Nothing,
+            (beside, _) => beside,
+        };
         let item = |account: &str| -> Result<Option<Sensitive>, CliError> {
             let item = self.items.get(account).map_err(failed)?;
             Ok(item.map(|s| Sensitive::new(s.expose())))
@@ -433,9 +442,11 @@ fn beside_entry(profile: &StoredProfile) -> String {
 fn in_commands(e: CliError, profile: &ProfileName) -> CliError {
     match e.reason() {
         Some(KEY_UNUSABLE) => e.with_remedy(format!(
-            "`{BIN} auth reset` removes every entry of the vault and its key, for every \
-             profile, and the sign-in from before profiles with them; then store the password \
-             again with `{BIN} auth login --overwrite --profile <NAME>`"
+            "`{BIN} auth logout --forget --profile {profile}` removes this profile's sign-in by \
+             name, without the key; then store the password again with `{BIN} auth login \
+             --profile {profile}`. `{BIN} auth reset` removes every entry of the vault and its \
+             key, for every profile, and also the keychain items `password` and `session` that \
+             0.3.3 reads"
         )),
         Some(Reason::CredentialUnreadable) => e.with_remedy(format!(
             "`{BIN} auth logout --forget --profile {profile}` removes it; then store the \
@@ -665,6 +676,88 @@ mod tests {
             now.password.as_ref().map(Sensitive::expose),
             Some("refused")
         );
+    }
+
+    /// A keychain that refuses to store a session, as a person can.
+    struct NoSession(MemoryKeys);
+
+    impl KeyStore for NoSession {
+        fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
+            self.0.get(account)
+        }
+        fn set(&self, account: &str, value: &Secret) -> Result<(), CliError> {
+            match account {
+                SESSION_ITEM => Err(CliError::Keychain("denied".into())),
+                _ => self.0.set(account, value),
+            }
+        }
+        fn delete(&self, account: &str) -> Result<bool, CliError> {
+            self.0.delete(account)
+        }
+    }
+
+    /// The same password with a try: the record goes first, so a write of the rest that
+    /// fails leaves the try on record. Its record cleared: the record goes last, so a
+    /// write of the rest that fails leaves the record, and the password stays stopped.
+    #[test]
+    fn a_try_is_on_record_first_and_a_cleared_record_goes_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(NoSession(MemoryKeys::new()));
+        keys.0.set(PASSWORD_ITEM, &Secret::new("dummy")).unwrap();
+        let store = Store::at(keys.clone(), dir.path());
+        let (old, _) = profiles();
+        let before = store.get(&old, Need::All).unwrap();
+        let mut tried = before.clone();
+        tried.beside.guard = blocked();
+        tried.session = Some("ss-id=new".into());
+        assert!(
+            store.put(&old, &before, &tried).is_err(),
+            "the session write fails"
+        );
+        let now = store.get(&old, Need::All).unwrap();
+        assert!(now.beside.guard.record().is_some(), "the try is on record");
+
+        let mut cleared = now.clone();
+        cleared.beside.guard = PasswordGuard::default();
+        cleared.session = Some("ss-id=new".into());
+        assert!(
+            store.put(&old, &now, &cleared).is_err(),
+            "the session write fails"
+        );
+        let after = store.get(&old, Need::All).unwrap();
+        assert!(after.beside.guard.record().is_some(), "the record stayed");
+    }
+
+    /// A record that is lost stops a sign-in but not a read with the session.
+    #[test]
+    fn a_lost_record_leaves_the_session_readable() {
+        let (keys, store, dir) = store();
+        let (old, _) = profiles();
+        keys.set(SESSION_ITEM, &Secret::new("ss-id=live")).unwrap();
+        store
+            .put(
+                &old,
+                &Credentials::default(),
+                &Credentials {
+                    beside: Beside {
+                        guard: blocked(),
+                        ..Beside::default()
+                    },
+                    ..Credentials::default()
+                },
+            )
+            .unwrap();
+        // The entry no longer decrypts.
+        for entry in std::fs::read_dir(dir.path().join("vault"))
+            .unwrap()
+            .flatten()
+        {
+            if entry.path().is_file() && !entry.file_name().to_string_lossy().starts_with('.') {
+                std::fs::write(entry.path(), b"damaged").unwrap();
+            }
+        }
+        assert!(store.get(&old, Need::Session).unwrap().session.is_some());
+        assert!(store.get(&old, Need::All).is_err());
     }
 
     /// A record of a refusal, as `send_password` writes it.

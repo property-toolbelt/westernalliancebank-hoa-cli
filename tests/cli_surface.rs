@@ -3,22 +3,25 @@
 //! home of its own, with one profile, `home`, and the tests' key store in files.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
 
-/// One home for the whole run, with the profile `home` and nothing signed in.
-fn home() -> &'static PathBuf {
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap().keep();
-        bare(&dir)
+thread_local! {
+    /// A home for each test, with the profile `home` and nothing signed in. Each test runs
+    /// on a thread of its own, which drops it when the test ends.
+    static HOME: tempfile::TempDir = {
+        let dir = tempfile::tempdir().unwrap();
+        bare(dir.path())
             .args(["profiles", "add", "home"])
             .assert()
             .success();
         dir
-    })
+    };
+}
+
+fn home() -> PathBuf {
+    HOME.with(|dir| dir.path().to_path_buf())
 }
 
 fn bare(dir: &std::path::Path) -> Command {
@@ -32,7 +35,7 @@ fn bare(dir: &std::path::Path) -> Command {
 }
 
 fn wabhoa() -> Command {
-    bare(home())
+    bare(&home())
 }
 
 /// For a command that reads an account: its profile, which has no sign-in.
@@ -424,5 +427,24 @@ fn an_account_command_without_a_profile_is_a_usage_error() {
         &["--version"],
     ] {
         wabhoa().args(args).assert().success();
+    }
+}
+
+/// A profile-free command refuses `--profile`, rather than seem to act on one.
+#[test]
+fn a_profile_free_command_refuses_a_profile() {
+    for args in [
+        &["info"][..],
+        &["writes"],
+        &["config", "show"],
+        &["config", "path"],
+        &["completions", "zsh"],
+        &["profiles", "list"],
+        &["auth", "reset", "--force"],
+        &["config", "set", "auto_login", "false"],
+    ] {
+        let out = as_home().args(args).assert().code(2);
+        let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+        assert!(said.contains("--profile"), "{args:?}: {said}");
     }
 }

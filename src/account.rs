@@ -308,18 +308,19 @@ impl<'a> Account<'a> {
             |block| self.blocked(block),
             |l| {
                 let password = l.password.as_ref().map_or("", Sensitive::expose);
-                portal.login(username, &pk_cli_secrets::Secret::new(password))
+                portal.login(username, &pk_cli_secrets::Secret::new(password))?;
+                // A post the portal took is a sign-in only once a read proves the session:
+                // one that does not would have every later command post the password again.
+                prove(&portal)
             },
         )?;
-        // The portal took it: nothing that fails from here on speaks against it.
         latest.beside.username = Some(username.to_string());
         self.put(latest)?;
         self.signed_in(&portal, latest)
     }
 
-    /// Store the session `portal` got, once a read proves it. The lock is held.
+    /// Store the session `portal` got, which a read proved. The lock is held.
     fn signed_in(&self, portal: &Portal, latest: &mut Credentials) -> Result<(), CliError> {
-        portal.get_text(HISTORY_PAGE)?;
         let session = portal.session_bundle().ok_or_else(|| {
             CliError::Upstream("login succeeded but the portal issued no session cookie".into())
         })?;
@@ -369,6 +370,28 @@ impl<'a> Account<'a> {
                 format!("sign in at the portal and set a new password; then store it with {new}")
             }
         }
+    }
+}
+
+/// The proof that a post the portal took gave a session: a read of the payment
+/// history, and a session cookie. Without it what came of the password is unknown.
+fn prove(portal: &Portal) -> Result<(), pk_cli_auth::password_guard::Unsigned> {
+    use pk_cli_auth::password_guard::Unsigned;
+    let why = Why::OutcomeUnknown;
+    let unknown = |e: CliError| {
+        let e = CliError::Auth(format!(
+            "the portal took the password, but the session it gave did not open the payment \
+             history: {}",
+            e.message()
+        ));
+        Unsigned::because(why, e.because(why.reason()))
+    };
+    portal.get_text(HISTORY_PAGE).map_err(unknown)?;
+    match portal.session_bundle() {
+        Some(_) => Ok(()),
+        None => Err(unknown(CliError::Upstream(
+            "the portal issued no session cookie".into(),
+        ))),
     }
 }
 
