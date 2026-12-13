@@ -1,6 +1,6 @@
 [package]
 name = "westernalliancebank-hoa-cli"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Western Alliance Bank HOA assessment payment portal from the command line — Keychain-secured, agent-friendly. Read-only. Unofficial."
@@ -19,6 +19,18 @@ path = "src/lib.rs"
 name = "wabhoa"
 path = "src/main.rs"
 
+[features]
+# The black-box tests' keychain in files. Never in a release.
+test-keys = []
+
+[[test]]
+name = "sign_in"
+required-features = ["test-keys"]
+
+[[test]]
+name = "cli_surface"
+required-features = ["test-keys"]
+
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
@@ -26,19 +38,19 @@ serde = { version = "1", features = ["derive"] }
 # preserve_order keeps DTO fields and table columns in the order the code
 # builds them, rather than alphabetized by serde_json's default BTreeMap.
 serde_json = { version = "1", features = ["preserve_order"] }
-pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0", features = ["reqwest"] }
-pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-http = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
-pk-cli-scrape = { git = "https://github.com/piekstra/cli-common", tag = "v0.24.0" }
+pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0", features = ["reqwest"] }
+pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-scrape = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "cookies", "rustls-tls"] }
 
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+tempfile = "3"
 
 [profile.release]
 strip = true

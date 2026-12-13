@@ -78,7 +78,9 @@ fn download_blocked(
         );
     }
     if !all && id.is_none() {
-        return Some("give a document id (see `wabhoa documents list`) or --all".into());
+        return Some(
+            "give a document id (see `wabhoa documents list --profile <NAME>`) or --all".into(),
+        );
     }
     None
 }
@@ -112,7 +114,7 @@ fn download(ctx: &Ctx, args: &DownloadArgs) -> Result<(), CliError> {
         // `download_blocked` already rejected this; kept total rather than
         // unreachable! so a future flag can't turn a logic slip into a panic.
         (false, None) => Err(CliError::Usage(
-            "give a document id (see `wabhoa documents list`) or --all".into(),
+            "give a document id (see `wabhoa documents list --profile <NAME>`) or --all".into(),
         )),
     }
 }
@@ -249,7 +251,7 @@ fn fetch(ctx: &Ctx, id: &str) -> Result<(Value, Vec<u8>), CliError> {
             .find(|s| s.get("id").and_then(Value::as_str) == Some(id))
             .ok_or_else(|| {
                 CliError::NotFound(format!(
-                    "no statement with id {id} — run `wabhoa documents list`"
+                    "no statement with id {id} — run `wabhoa documents list --profile <NAME>`"
                 ))
             })?;
         let bytes = c.download_statement(id)?;

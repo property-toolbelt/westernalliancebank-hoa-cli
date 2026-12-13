@@ -8,31 +8,43 @@
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
-use pk_cli_auth::{AuthStatus, LoginArgs, LogoutArgs, SetCredentialArgs};
+use pk_cli_auth::password_guard::RetryArgs;
+use pk_cli_auth::reset::{Reset, ResetArgs};
+use pk_cli_auth::{KeyArgs, LoginArgs, LogoutArgs, SetCredentialArgs};
+use pk_cli_config::profile::command::ProfilesCommand;
+use pk_cli_config::profile::ProfileArg;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::transport::require_secure_url;
 use pk_cli_core::{output, CliError, CommonArgs};
-use pk_cli_secrets::CredentialStore;
 use pk_cli_selfupdate::{SelfUpdateArgs, Updater};
 
-use wabhoa::client::establish_session;
+use wabhoa::account::{named, Account};
+use wabhoa::auth;
 use wabhoa::commands::{
     api, documents, methods, notifications, payments, profile, properties, scheduled, summary,
     writes, Ctx,
 };
-use wabhoa::config::{self, Config, KEYCHAIN_ACCOUNT, SESSION_ACCOUNT};
+use wabhoa::config::{self, Config, Settings};
+use wabhoa::credentials::Store;
+use wabhoa::profiles::Host;
+use wabhoa::BIN;
 
-const BIN: &str = "wabhoa";
 const REPO: &str = "property-toolbelt/westernalliancebank-hoa-cli";
 
 /// Western Alliance Bank HOA assessment portal from the command line —
 /// properties, balances, payment history, and schedules. Read-only. Unofficial.
+///
+/// Each portal login is a profile, and every command that reads an account names
+/// one with `--profile <NAME>`.
 #[derive(Parser, Debug)]
 #[command(name = BIN, version, about, long_about = None)]
 struct Cli {
     #[command(flatten)]
     common: CommonArgs,
+
+    #[command(flatten)]
+    profile: ProfileArg,
 
     #[command(subcommand)]
     command: Command,
@@ -43,6 +55,10 @@ enum Command {
     /// Portal login, session status, and credential management.
     #[command(subcommand)]
     Auth(AuthCmd),
+    /// The profiles, one for each portal login: list, add, rename, remove, adopt,
+    /// leftovers. `--profile` picks one for a command.
+    #[command(subcommand)]
+    Profiles(ProfilesCommand),
     /// Non-secret settings.
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -66,7 +82,7 @@ enum Command {
     /// Published documents — association statement packets (documents/v1).
     #[command(subcommand, visible_alias = "statements")]
     Documents(documents::Cmd),
-    /// The account holder on file.
+    /// The account holder on file (not a login: `--profile` picks one of those).
     Profile,
     /// Portal write endpoints this CLI deliberately does not implement.
     Writes,
@@ -86,10 +102,23 @@ enum AuthCmd {
     Login(LoginArgs),
     /// Report credential and session state (auth-status/v1).
     Status,
-    /// Clear the cached session; --forget also removes the stored password.
+    /// Send the stored password once more, after a try that did not sign in stopped
+    /// every command from doing so (auth-retry/v1). Asks first. With nothing to retry it
+    /// sends nothing, and `signed_in` says only that a session is stored.
+    Retry(RetryArgs),
+    /// Clear the cached session; --forget also removes the stored password of this
+    /// profile.
     Logout(LogoutArgs),
-    /// Raw keychain write for rotation / headless setup.
+    /// Store the password without sending it (rotation / headless setup); the next read
+    /// is its first try.
     SetCredential(SetCredentialArgs),
+    /// Read every keychain item this profile's commands can need, and say what the
+    /// keychain did (auth-key/v1). Run it at the screen after an update and answer each
+    /// dialog with Always Allow, so that none is left for a run nobody watches.
+    Key(KeyArgs),
+    /// Remove every entry of the vault and its key, of every profile, and the keychain
+    /// items from before profiles (auth-reset/v1): for a key that is lost.
+    Reset(ResetArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -98,7 +127,8 @@ enum ConfigCmd {
     Path,
     /// Show the effective configuration.
     Show,
-    /// Set a config key (base_url, username).
+    /// Set a config key: base_url or auto_login for every profile, or username for the
+    /// one of --profile.
     Set { key: String, value: String },
     /// Remove a config key.
     Unset { key: String },
@@ -112,35 +142,43 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> Result<(), CliError> {
-    let store = ConfigStore::new(BIN);
-    let creds = CredentialStore::for_binary(BIN);
-    let cfg: Config = store.load()?;
-    let ctx = Ctx {
-        common: &cli.common,
-        cfg: &cfg,
-        creds: &creds,
-    };
-
+    let config = ConfigStore::new(BIN);
+    let common = &cli.common;
+    if let (Some(_), Some(command)) = (&cli.profile.profile, profile_free(&cli.command)) {
+        return Err(CliError::Usage(format!(
+            "`{BIN} {command}` acts on no profile, so it takes no --profile"
+        )));
+    }
+    let read = |command: &dyn Fn(&Ctx) -> Result<(), CliError>| as_profile(cli, &config, command);
     match &cli.command {
-        Command::Auth(cmd) => auth(cli, cmd, &store, &creds, &cfg),
-        Command::Config(cmd) => config_cmd(cli, cmd, &store),
-        Command::Summary => summary::run(&ctx),
-        Command::Properties(cmd) => properties::run(&ctx, cmd),
-        Command::Payments(cmd) => payments::run(&ctx, cmd),
-        Command::Scheduled(cmd) => scheduled::run(&ctx, cmd),
-        Command::Methods(cmd) => methods::run(&ctx, cmd),
-        Command::Notifications(cmd) => notifications::run(&ctx, cmd),
-        Command::Documents(cmd) => documents::run(&ctx, cmd),
-        Command::Profile => profile::run(&ctx),
-        Command::Writes => writes::run(&ctx),
-        Command::Api(args) => api::run(&ctx, args),
+        Command::Auth(AuthCmd::Reset(args)) => reset(common, args, &config),
+        Command::Auth(cmd) => read(&|ctx| auth_cmd(ctx, cmd)),
+        Command::Profiles(cmd) => pk_cli_config::profile::command::run(
+            cmd,
+            &Host {
+                config: &config,
+                store: &Store::open()?,
+            },
+            common,
+        ),
+        Command::Config(cmd) => config_cmd(cli, cmd, &config),
+        Command::Summary => read(&summary::run),
+        Command::Properties(cmd) => read(&|ctx| properties::run(ctx, cmd)),
+        Command::Payments(cmd) => read(&|ctx| payments::run(ctx, cmd)),
+        Command::Scheduled(cmd) => read(&|ctx| scheduled::run(ctx, cmd)),
+        Command::Methods(cmd) => read(&|ctx| methods::run(ctx, cmd)),
+        Command::Notifications(cmd) => read(&|ctx| notifications::run(ctx, cmd)),
+        Command::Documents(cmd) => read(&|ctx| documents::run(ctx, cmd)),
+        Command::Profile => read(&profile::run),
+        Command::Writes => writes::run(common),
+        Command::Api(args) => read(&|ctx| api::run(ctx, args)),
         Command::SelfUpdate(args) => Updater {
             repo: REPO.into(),
             binary: BIN.into(),
             target: env!("BUILD_TARGET").into(),
             current: env!("CARGO_PKG_VERSION").into(),
         }
-        .run(args, cli.common.json, cli.common.quiet),
+        .run(args, common.json, common.quiet),
         Command::Completions { shell } => {
             clap_complete::generate(*shell, &mut Cli::command(), BIN, &mut std::io::stdout());
             Ok(())
@@ -153,9 +191,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 AuthInfo {
                     required: true,
                     method: "password".into(),
-                    login_hint: Some(format!("{BIN} auth login")),
+                    login_hint: Some(format!("{BIN} auth login --profile <NAME>")),
                 },
                 &[
+                    "profiles",
                     "summary",
                     "properties",
                     "payments",
@@ -175,93 +214,79 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     }
 }
 
-fn auth(
-    cli: &Cli,
-    cmd: &AuthCmd,
-    store: &ConfigStore,
-    creds: &CredentialStore,
-    cfg: &Config,
-) -> Result<(), CliError> {
-    match cmd {
-        AuthCmd::Login(args) => login(cli, args, creds, cfg),
-        AuthCmd::Status => {
-            let has_password = creds.get(KEYCHAIN_ACCOUNT)?.is_some();
-            let has_session = creds.get(SESSION_ACCOUNT)?.is_some();
-            let mut status = AuthStatus::new(true, has_session, pk_cli_auth::AuthMethod::Password);
-            status.username = cfg.username();
-            status.credential_in_keychain = Some(has_password);
-            // A stored session is necessary but not sufficient — the portal may
-            // have expired it server-side; the first read is the real check.
-            status.authenticated = has_session;
-            status.emit(cli.common.json);
-            Ok(())
-        }
-        AuthCmd::Logout(args) => {
-            creds.delete(SESSION_ACCOUNT)?;
-            if args.forget {
-                creds.delete(KEYCHAIN_ACCOUNT)?;
-                store.clear()?;
-                if !cli.common.quiet {
-                    eprintln!("session cleared; password removed");
-                }
-            } else if !cli.common.quiet {
-                eprintln!("session cleared (password kept; use --forget to remove it)");
-            }
-            Ok(())
-        }
-        AuthCmd::SetCredential(args) => {
-            if creds.get(KEYCHAIN_ACCOUNT)?.is_some() && !args.overwrite {
-                return Err(CliError::Usage(
-                    "a password is already stored; pass --overwrite to replace it".into(),
-                ));
-            }
-            let secret = args.source.read(None)?;
-            creds.set(KEYCHAIN_ACCOUNT, &secret)?;
-            if !cli.common.quiet {
-                eprintln!("password stored in the OS keychain ({})", creds.service());
-            }
-            Ok(())
-        }
+/// The command, when it acts on no profile and so refuses `--profile`. `config set|unset`
+/// of a shared key refuses it in [`change`].
+fn profile_free(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Profiles(_) => Some("profiles"),
+        Command::Writes => Some("writes"),
+        Command::SelfUpdate(_) => Some("self-update"),
+        Command::Completions { .. } => Some("completions"),
+        Command::Info => Some("info"),
+        Command::Auth(AuthCmd::Reset(_)) => Some("auth reset"),
+        Command::Config(ConfigCmd::Path) => Some("config path"),
+        Command::Config(ConfigCmd::Show) => Some("config show"),
+        _ => None,
     }
 }
 
-/// Full portal login. The portal has no second factor: a correct password
-/// returns the session cookies directly.
-fn login(
+/// Run `command` for the account of `--profile`, which must be given and configured: the
+/// first thing of every command that touches an account, before the keychain is read.
+fn as_profile(
     cli: &Cli,
-    args: &LoginArgs,
-    creds: &CredentialStore,
-    cfg: &Config,
+    config: &ConfigStore,
+    command: &dyn Fn(&Ctx) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
-    // The password goes to this host, so refuse it before asking for the password.
-    require_secure_url(&cfg.base_url())?;
-    let username = cfg.username().ok_or_else(|| {
-        CliError::Usage(format!(
-            "no portal email configured — run `{BIN} config set username <you@example.com>`"
-        ))
-    })?;
+    let cfg: Config = config.load()?;
+    let name = cli.profile.require(&cfg.profiles, BIN)?;
+    let store = Store::open()?;
+    let account = Account::new(
+        &store,
+        config,
+        &cfg,
+        cfg.profiles.stored(&name)?,
+        cli.common.quiet,
+    )?;
+    command(&Ctx {
+        common: &cli.common,
+        account: &account,
+    })
+    .map_err(|e| named(e, &name))
+}
 
-    // Take the password from the keychain, falling back to the standard
-    // ingestion flags so a first run can supply it inline.
-    let password = match creds.get(KEYCHAIN_ACCOUNT)? {
-        Some(p) if !args.overwrite => p,
-        _ => {
-            let prompt = if args.non_interactive {
-                None
-            } else {
-                Some("Portal password")
-            };
-            let secret = args.source.read(prompt)?;
-            creds.set(KEYCHAIN_ACCOUNT, &secret)?;
-            secret
+fn auth_cmd(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
+    let (common, account) = (ctx.common, ctx.account);
+    match cmd {
+        AuthCmd::Login(args) => auth::login(common, args, account),
+        AuthCmd::Status => auth::status(common, account),
+        AuthCmd::Retry(args) => auth::retry(common, args, account),
+        AuthCmd::Logout(args) => auth::logout(common, args, account),
+        AuthCmd::SetCredential(args) => auth::set_credential(common, args, account),
+        AuthCmd::Key(args) => {
+            let keys = account.store.check_keys(&account.profile, args)?;
+            match keys.emit(common.json) {
+                0 => Ok(()),
+                // The document is out; an error returned would print another.
+                code => std::process::exit(code),
+            }
         }
-    };
-
-    establish_session(cfg, creds, &username, &password)?;
-    if !cli.common.quiet {
-        eprintln!("session cached in the OS keychain ({})", creds.service());
+        AuthCmd::Reset(_) => unreachable!("needs no profile"),
     }
-    Ok(())
+}
+
+/// `auth reset`: for a vault whose key is lost, so no profile is asked for.
+fn reset(common: &CommonArgs, args: &ResetArgs, config: &ConfigStore) -> Result<(), CliError> {
+    let store = Store::open()?;
+    let profiles = || Ok(config.load::<Config>()?.profiles);
+    let items = || store.delete_items();
+    Reset::new(BIN, "Western Alliance Bank HOA", &store.vault, &store.lock)
+        .profiles(&profiles)
+        .also(
+            "the keychain items of the sign-in from before profiles: store its password again \
+             with `wabhoa auth login --overwrite --profile <NAME>`",
+            &items,
+        )
+        .run(args, common)
 }
 
 fn config_cmd(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliError> {
@@ -280,30 +305,50 @@ fn config_cmd(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), Cli
             }
             Ok(())
         }
-        ConfigCmd::Set { key, value } => {
-            if key == "base_url" {
-                require_secure_url(value)?;
-            }
-            let mut cfg: Config = store.load()?;
-            match key.as_str() {
-                "base_url" => cfg.base_url = Some(value.clone()),
-                "username" => cfg.username = Some(value.clone()),
-                "auto_login" => cfg.auto_login = Some(parse_bool(value)?),
-                other => return Err(unknown_key(other)),
-            }
-            store.save(&cfg)
-        }
-        ConfigCmd::Unset { key } => {
-            let mut cfg: Config = store.load()?;
-            match key.as_str() {
-                "base_url" => cfg.base_url = None,
-                "username" => cfg.username = None,
-                "auto_login" => cfg.auto_login = None,
-                other => return Err(unknown_key(other)),
-            }
-            store.save(&cfg)
-        }
+        ConfigCmd::Set { key, value } => change(cli, store, key, Some(value)),
+        ConfigCmd::Unset { key } => change(cli, store, key, None),
     }
+}
+
+/// `config set` and `config unset`: one locked read, change and write.
+fn change(
+    cli: &Cli,
+    store: &ConfigStore,
+    key: &str,
+    value: Option<&String>,
+) -> Result<(), CliError> {
+    let text = || value.cloned();
+    let flag = || value.map(|v| parse_bool(v)).transpose();
+    if key != "username" && cli.profile.profile.is_some() {
+        return Err(CliError::Usage(format!(
+            "`{key}` is shared by every profile, so it takes no --profile"
+        )));
+    }
+    if let (Some(url), "base_url") = (value, key) {
+        require_secure_url(url)?;
+    }
+    if key == "username" {
+        // A sign-in from before profiles says whose it is only by the name that changes.
+        as_profile(cli, store, &|ctx| ctx.account.record_owner())?;
+    }
+    store.update(|cfg: &mut Config| {
+        match key {
+            "base_url" => cfg.base_url = text(),
+            "auto_login" => cfg.auto_login = flag()?,
+            "username" => {
+                let name = cli.profile.require(&cfg.profiles, BIN)?;
+                let adopted = cfg.profiles.legacy_credential(&name).is_some();
+                let settings = Settings { username: text() };
+                cfg.profiles.set_settings(&name, &settings)?;
+                // The release before profiles reads the same password with this name.
+                if adopted {
+                    cfg.username = text();
+                }
+            }
+            other => return Err(unknown_key(other)),
+        }
+        Ok(())
+    })
 }
 
 /// Parse a boolean config value, accepting the spellings a user actually

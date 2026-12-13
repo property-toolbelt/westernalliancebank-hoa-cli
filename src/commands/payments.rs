@@ -96,7 +96,7 @@ pub fn run(ctx: &Ctx, cmd: &Cmd) -> Result<(), CliError> {
                         == Some(transaction_number.as_str())
                 })
                 .ok_or_else(|| {
-                    CliError::NotFound(format!("no payment with transaction number {transaction_number} — run `wabhoa payments list`"))
+                    CliError::NotFound(format!("no payment with transaction number {transaction_number} — run `wabhoa payments list --profile <NAME>`"))
                 })?;
             emit(ctx, "payment", payment.clone(), output::render);
             Ok(())

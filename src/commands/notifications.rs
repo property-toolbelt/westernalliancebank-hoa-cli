@@ -70,7 +70,7 @@ pub fn run(ctx: &Ctx, cmd: &Cmd) -> Result<(), CliError> {
                 .find(|n| n.get("id").and_then(Value::as_str) == Some(notification_id.as_str()))
                 .ok_or_else(|| {
                     CliError::NotFound(format!(
-                        "no notification with id {notification_id} — run `wabhoa notifications list`"
+                        "no notification with id {notification_id} — run `wabhoa notifications list --profile <NAME>`"
                     ))
                 })?;
             emit(ctx, "notification", found.clone(), output::render);

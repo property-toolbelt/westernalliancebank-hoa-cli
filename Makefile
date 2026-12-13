@@ -15,11 +15,13 @@ build:
 release:
 	$(CARGO) build --release
 
+# `test-keys` keeps the black-box tests' keychain in files; a release has none of it.
 test:
-	$(CARGO) test --all
+	$(CARGO) test --all --features test-keys
 
 lint:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --all-targets --features test-keys -- -D warnings
+	$(CARGO) clippy -- -D warnings
 
 fmt:
 	$(CARGO) fmt --all
@@ -60,12 +62,18 @@ if [ -x "$$HOME/Dev/cli-common/scripts/dev-sign.sh" ]; then \
 else echo "cli-common/scripts/dev-sign.sh not found — $(SIGN_TARGET) left ad-hoc signed"; fi
 endef
 
-# Cheap sanity checks needing no config or network: version, help, and the two
-# commands that answer without a session.
+# Cheap sanity checks needing no config or network: version, help, the commands
+# that answer without a session, no tests' key store in a plain build, and an
+# account command without --profile stopping at exit 2 before any key is read.
+# The binary runs with a home of its own; cargo keeps the real one.
+SMOKE_ENV = HOME=$(CURDIR)/target/smoke/home XDG_CONFIG_HOME=$(CURDIR)/target/smoke/config
 smoke: release
-	./target/release/$(BIN) --version
-	./target/release/$(BIN) --help > /dev/null
-	./target/release/$(BIN) info > /dev/null
-	./target/release/$(BIN) writes > /dev/null
+	@! grep -aq WABHOA_TEST_KEYS target/release/$(BIN)
+	@! grep -aq WABHOA_TEST_NOW target/release/$(BIN)
+	$(SMOKE_ENV) ./target/release/$(BIN) --version
+	$(SMOKE_ENV) ./target/release/$(BIN) --help > /dev/null
+	$(SMOKE_ENV) ./target/release/$(BIN) info > /dev/null
+	$(SMOKE_ENV) ./target/release/$(BIN) writes > /dev/null
+	@set +e; $(SMOKE_ENV) ./target/release/$(BIN) summary >/dev/null 2>&1; code=$$?; set -e; test $$code -eq 2
 
 verify: fmt-check lint test smoke

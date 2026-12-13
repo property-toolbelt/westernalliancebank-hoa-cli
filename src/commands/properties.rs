@@ -53,7 +53,7 @@ pub fn run(ctx: &Ctx, cmd: &Cmd) -> Result<(), CliError> {
                 .find(|p| p.get("id").and_then(Value::as_str) == Some(property_id.as_str()))
                 .ok_or_else(|| {
                     CliError::NotFound(format!(
-                        "no property with id {property_id} — run `wabhoa properties list`"
+                        "no property with id {property_id} — run `wabhoa properties list --profile <NAME>`"
                     ))
                 })?;
 

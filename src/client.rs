@@ -16,19 +16,20 @@
 //! No second factor is involved: a correct password logs straight in. That is
 //! the portal's design, not an oversight on this client's part.
 //!
-//! So `wabhoa auth login` posts the password once and caches the resulting
-//! cookie bundle in the OS keychain; ordinary commands replay it.
+//! So `wabhoa auth login` posts the password once and keeps the resulting
+//! cookie bundle for the profile; ordinary commands replay it. This module keeps
+//! nothing itself: `crate::account` stores the bundle and is the one place that
+//! sends a stored password, and [`Portal::login`] says what an answer means of it.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use pk_cli_auth::password_guard::{Unsigned, Why};
 use pk_cli_core::transport::{require_secure_url, same_host_redirects, secure_redirects};
 use pk_cli_core::CliError;
-use pk_cli_secrets::{CredentialStore, Secret};
+use pk_cli_secrets::Secret;
 use reqwest::cookie::CookieStore;
 use serde_json::{json, Value};
-
-use crate::config::{Config, SESSION_ACCOUNT};
 
 /// A recent desktop Chrome UA. The portal sits behind Cloudflare, which
 /// rejects obviously-bot clients.
@@ -49,16 +50,6 @@ pub struct Portal {
     login_http: reqwest::blocking::Client,
     jar: Arc<reqwest::cookie::Jar>,
     base: String,
-    /// Keychain write-back for a rotated cookie bundle. ServiceStack re-issues
-    /// session cookies as it pleases; replaying only the originally-seeded
-    /// values would eventually go stale despite the portal having just handed
-    /// us live ones.
-    sync: Option<SessionSync>,
-}
-
-struct SessionSync {
-    creds: CredentialStore,
-    last: std::cell::RefCell<String>,
 }
 
 /// Refuse an absolute URL off `https` for `api`, before a session exists. A path
@@ -107,44 +98,15 @@ impl Portal {
             login_http: client(same_host_redirects())?,
             jar,
             base,
-            sync: None,
         })
     }
 
-    /// Replay a cached session from the keychain. The session is *not* verified
-    /// here; the first read surfaces expiry.
-    pub fn from_cached_session(cfg: &Config, creds: &CredentialStore) -> Result<Self, CliError> {
-        // First, so a refused base URL never costs a keychain read.
-        let mut portal = Portal::new(cfg.base_url())?;
-        let session = creds.get(SESSION_ACCOUNT)?.ok_or_else(|| {
-            CliError::Auth("no portal session stored — run `wabhoa auth login`".into())
-        })?;
-        portal.seed_bundle(session.expose());
-        portal.sync = Some(SessionSync {
-            creds: CredentialStore::new(creds.service()),
-            last: std::cell::RefCell::new(session.expose().to_string()),
-        });
+    /// A client with a kept session bundle in its jar. The session is *not*
+    /// verified here; the first read surfaces expiry.
+    pub fn with_session(base: impl Into<String>, bundle: &str) -> Result<Self, CliError> {
+        let portal = Portal::new(base)?;
+        portal.seed_bundle(bundle);
         Ok(portal)
-    }
-
-    /// Persist the cookie bundle if the portal rotated any of it. Best-effort:
-    /// a keychain hiccup must not fail a read that already succeeded.
-    fn sync_session(&self) {
-        let Some(sync) = &self.sync else { return };
-        let Some(current) = self.session_bundle() else {
-            return;
-        };
-        let current = current.expose().to_string();
-        if *sync.last.borrow() == current {
-            return;
-        }
-        if sync
-            .creds
-            .set(SESSION_ACCOUNT, &Secret::new(current.clone()))
-            .is_ok()
-        {
-            *sync.last.borrow_mut() = current;
-        }
     }
 
     fn url(&self, path: &str) -> Result<String, CliError> {
@@ -201,47 +163,80 @@ impl Portal {
 
     // ---- Authentication ----------------------------------------------------
 
-    /// Exchange a username and password for a session.
-    pub fn login(&self, username: &str, password: &Secret) -> Result<(), CliError> {
+    /// Exchange a username and password for a session: one post, and what its
+    /// answer says of the password ([`Unsigned`]).
+    ///
+    /// - A `401` is a refusal, or a lock when the portal's message says so.
+    /// - An answer asking for a new password (expired, reset) needs a person.
+    /// - No connection is no try. A send that failed after the connection was
+    ///   made may have reached the portal: its outcome is unknown.
+    /// - 400, 403, 404, 429, 502, 503 and 504 judge nothing. Any other error
+    ///   status, a 500 above all, came after the portal read the password: its
+    ///   outcome is unknown.
+    pub fn login(&self, username: &str, password: &Secret) -> Result<(), Unsigned> {
         let body = json!({
             "UserName": username,
             "Password": password.expose(),
             "RememberMe": false,
         });
-        let resp = self
+        let url = self.url(LOGIN_PATH).map_err(Unsigned::untried)?;
+        let resp = match self
             .login_http
-            .post(self.url(LOGIN_PATH)?)
+            .post(url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .header("Origin", self.base.trim_end_matches('/'))
             .json(&body)
             .send()
-            .map_err(|e| upstream("login request failed", e))?;
+        {
+            Ok(resp) => resp,
+            Err(e) if e.is_connect() || e.is_builder() => {
+                return Err(Unsigned::untried(upstream("login request failed", e)))
+            }
+            Err(e) => {
+                let why = Why::OutcomeUnknown;
+                let e = upstream("login request failed after it was sent", e);
+                return Err(Unsigned::because(why, e.because(why.reason())));
+            }
+        };
 
-        let status = resp.status();
-        let text = resp.text().unwrap_or_default();
-        if status.as_u16() == 401 {
-            // ServiceStack answers bad credentials with a typed error body.
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/ResponseStatus/Message")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| "invalid username or password".into());
-            return Err(CliError::Auth(format!(
-                "{msg} — check `wabhoa config show`, then re-run `wabhoa auth login`"
-            )));
-        }
-        if !status.is_success() {
-            return Err(CliError::Upstream(format!(
-                "login returned HTTP {}{}",
-                status.as_u16(),
+        let status = resp.status().as_u16();
+        let text = match resp.text() {
+            Ok(text) => text,
+            Err(e) => {
+                let why = Why::OutcomeUnknown;
+                let e = upstream("reading the login answer", e);
+                return Err(Unsigned::because(why, e.because(why.reason())));
+            }
+        };
+        let message = serde_json::from_str::<Value>(&text).ok().and_then(|v| {
+            v.pointer("/ResponseStatus/Message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        match judge(status, message.as_deref()) {
+            Judged::SignedIn => Ok(()),
+            Judged::Untried => Err(Unsigned::untried(CliError::Upstream(format!(
+                "login returned HTTP {status}{}",
                 body_hint(&text)
-            )));
+            )))),
+            Judged::Why(why) => {
+                let said = match why {
+                    Why::OutcomeUnknown => {
+                        format!("login returned HTTP {status}{}", body_hint(&text))
+                    }
+                    _ => format!(
+                        "the portal answered the sign-in: {}",
+                        message.as_deref().unwrap_or("invalid username or password")
+                    ),
+                };
+                let e = match why {
+                    Why::OutcomeUnknown => CliError::Upstream(said),
+                    _ => CliError::Auth(said),
+                };
+                Err(Unsigned::because(why, e.because(why.reason())))
+            }
         }
-        Ok(())
     }
 
     // ---- Reads -------------------------------------------------------------
@@ -258,11 +253,7 @@ impl Portal {
             .header("X-Requested-With", "XMLHttpRequest")
             .send()
             .map_err(|e| upstream(&format!("GET {path} failed"), e))?;
-        let out = self.handle_text(resp, path);
-        if out.is_ok() {
-            self.sync_session();
-        }
-        out
+        self.handle_text(resp, path)
     }
 
     /// Fetch a published statement packet's PDF bytes.
@@ -322,7 +313,6 @@ impl Portal {
             .send()
             .map_err(|e| upstream(&format!("POST {path} failed"), e))?;
         let text = self.handle_text(resp, path)?;
-        self.sync_session();
         parse_json(&text, path)
     }
 
@@ -339,7 +329,7 @@ impl Portal {
         let final_path = resp.url().path().to_string();
         if matches!(status.as_u16(), 401 | 403) {
             return Err(CliError::Auth(format!(
-                "portal returned {} for {path} — run `wabhoa auth login`",
+                "portal returned {} for {path} — run `wabhoa auth login --profile <NAME>`",
                 status.as_u16()
             )));
         }
@@ -357,9 +347,42 @@ impl Portal {
             )));
         }
         if let Some(tell) = expired_session(path, &final_path, &text) {
-            return Err(CliError::Auth(format!("{tell} — run `wabhoa auth login`")));
+            return Err(CliError::Auth(format!(
+                "{tell} — run `wabhoa auth login --profile <NAME>`"
+            )));
         }
         Ok(text)
+    }
+}
+
+/// What an answer to the login post says of the password.
+#[derive(Debug, PartialEq)]
+enum Judged {
+    SignedIn,
+    /// Not judged: refused before the form was read, or a gateway's answer.
+    Untried,
+    Why(Why),
+}
+
+/// The status rules, and the portal's wording on a `401` alone, in one place: "lock"
+/// is a lock, an expired password or a reset needs a person, any other `401` is a
+/// refusal. 400, 403, 404, 429, 502, 503 and 504 judge nothing, whatever their body
+/// says; any other error status came after the portal read the password.
+fn judge(status: u16, message: Option<&str>) -> Judged {
+    match status {
+        200..=299 => Judged::SignedIn,
+        401 => {
+            let said = message.unwrap_or("").to_lowercase();
+            if said.contains("lock") {
+                Judged::Why(Why::Locked)
+            } else if said.contains("expired") || said.contains("reset your password") {
+                Judged::Why(Why::NeedsPerson)
+            } else {
+                Judged::Why(Why::Refused)
+            }
+        }
+        400 | 403 | 404 | 429 | 502 | 503 | 504 => Judged::Untried,
+        _ => Judged::Why(Why::OutcomeUnknown),
     }
 }
 
@@ -396,29 +419,6 @@ fn expired_session(requested: &str, final_path: &str, body: &str) -> Option<&'st
     None
 }
 
-/// Log in and cache the resulting session in the keychain.
-///
-/// Shared by the explicit `auth login` and the automatic recovery in
-/// [`crate::commands::Ctx::read`], so both prove the session works before
-/// storing it: a login that can't actually read leaves no broken session
-/// behind, and the cookies stored are the ones that survived that read, since
-/// the portal may rotate them mid-flight.
-pub fn establish_session(
-    cfg: &Config,
-    creds: &CredentialStore,
-    username: &str,
-    password: &Secret,
-) -> Result<(), CliError> {
-    let portal = Portal::new(cfg.base_url())?;
-    portal.login(username, password)?;
-    portal.get_text(crate::commands::HISTORY_PAGE)?;
-    let session = portal.session_bundle().ok_or_else(|| {
-        CliError::Upstream("login succeeded but the portal issued no session cookie".into())
-    })?;
-    creds.set(SESSION_ACCOUNT, &session)
-}
-
-/// Parse a response body as JSON, reporting an HTML body as session expiry.
 fn parse_json(text: &str, path: &str) -> Result<Value, CliError> {
     if text.trim().is_empty() {
         return Ok(Value::Null);
@@ -426,7 +426,7 @@ fn parse_json(text: &str, path: &str) -> Result<Value, CliError> {
     serde_json::from_str(text).map_err(|_| {
         if text.trim_start().starts_with('<') {
             CliError::Auth(
-                "portal returned HTML instead of JSON (session expired) — run `wabhoa auth login`"
+                "portal returned HTML instead of JSON (session expired) — run `wabhoa auth login --profile <NAME>`"
                     .into(),
             )
         } else {
@@ -513,7 +513,7 @@ fn pdf_error(bytes: &[u8], file_name: &str) -> Option<String> {
     if first_visible == Some(b'<') {
         return Some(format!(
             "portal returned an HTML page instead of a PDF for statement {file_name:?} \
-             — the session most likely lapsed mid-download; run `wabhoa auth login` and retry"
+             — the session most likely lapsed mid-download; run `wabhoa auth login --profile <NAME>` and retry"
         ));
     }
     Some(format!(
@@ -640,7 +640,8 @@ mod tests {
         let err = Portal::new(base.as_str())
             .unwrap()
             .login("user", &Secret::new("dummy-password"))
-            .unwrap_err();
+            .unwrap_err()
+            .error;
         assert!(err.to_string().contains("another host"), "{err}");
         assert!(reached.lock().unwrap().is_empty());
     }
@@ -729,15 +730,67 @@ mod tests {
         assert!(p.session_bundle().is_none());
     }
 
+    /// The wording counts on a `401` alone: a gateway's or a refusal's "expired" is
+    /// no judgment of the password.
     #[test]
-    fn sync_is_a_noop_without_a_keychain_binding() {
-        // `Portal::new` is the login-time client: no cached session to write
-        // back to, so syncing must do nothing rather than panic.
-        let p = portal();
-        assert!(p.sync.is_none());
-        p.seed_bundle("ss-id=fresh");
-        p.sync_session();
-        assert_eq!(p.cookie("ss-id").as_deref(), Some("fresh"));
+    fn the_wording_counts_on_a_401_alone() {
+        let expired = Some("Your password has expired");
+        assert_eq!(judge(401, expired), Judged::Why(Why::NeedsPerson));
+        assert_eq!(judge(401, Some("account locked")), Judged::Why(Why::Locked));
+        assert_eq!(
+            judge(401, Some("something else")),
+            Judged::Why(Why::Refused)
+        );
+        for status in [403, 503, 429] {
+            assert_eq!(judge(status, expired), Judged::Untried, "{status}");
+            assert_eq!(judge(status, Some("locked")), Judged::Untried, "{status}");
+        }
+        assert_eq!(judge(200, expired), Judged::SignedIn);
+        assert_eq!(judge(500, expired), Judged::Why(Why::OutcomeUnknown));
+    }
+
+    /// What each answer to the post says of the password.
+    #[test]
+    fn the_login_answer_is_judged() {
+        let answer = |status: &'static str, body: &'static str| {
+            let (base, _) = stub(move |_| {
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            });
+            Portal::new(base.as_str())
+                .unwrap()
+                .login("user", &Secret::new("dummy-password"))
+                .err()
+                .map(|u| u.why)
+        };
+        let message = |m| -> &'static str {
+            Box::leak(format!(r#"{{"ResponseStatus":{{"Message":"{m}"}}}}"#).into_boxed_str())
+        };
+        assert_eq!(answer("200 OK", "{}"), None);
+        assert_eq!(answer("401 Unauthorized", "{}"), Some(Some(Why::Refused)));
+        let locked = message("Your account is locked");
+        assert_eq!(answer("401 Unauthorized", locked), Some(Some(Why::Locked)));
+        let expired = message("Your password has expired");
+        assert_eq!(
+            answer("401 Unauthorized", expired),
+            Some(Some(Why::NeedsPerson))
+        );
+        for status in [
+            "503 Service Unavailable",
+            "502 Bad Gateway",
+            "429 Too Many Requests",
+        ] {
+            assert_eq!(answer(status, "busy"), Some(None), "{status}");
+        }
+        for status in ["500 Internal Server Error", "501 Not Implemented"] {
+            assert_eq!(
+                answer(status, "oops"),
+                Some(Some(Why::OutcomeUnknown)),
+                "{status}"
+            );
+        }
     }
 
     /// Every one of these is a response shape observed from the live portal on

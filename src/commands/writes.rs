@@ -7,13 +7,14 @@
 //!
 //! Needs no session: it reports this CLI's own scope, not account state.
 
-use pk_cli_core::{output, CliError};
+use pk_cli_core::{output, CliError, CommonArgs};
 use serde_json::{json, Value};
 
-use super::{emit, items, table_view, Ctx};
+use super::{items, table_view};
 use crate::writes::CAPABILITIES;
 
-pub fn run(ctx: &Ctx) -> Result<(), CliError> {
+/// Needs no profile: it reads nothing of an account.
+pub fn run(common: &CommonArgs) -> Result<(), CliError> {
     let rows: Vec<Value> = CAPABILITIES
         .iter()
         .map(|c| {
@@ -27,8 +28,8 @@ pub fn run(ctx: &Ctx) -> Result<(), CliError> {
         })
         .collect();
 
-    emit(
-        ctx,
+    output::emit(
+        common.json,
         "write-capability-list",
         json!({ "writes": rows }),
         |v| {
