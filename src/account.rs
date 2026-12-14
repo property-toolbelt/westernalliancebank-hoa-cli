@@ -373,8 +373,11 @@ impl<'a> Account<'a> {
     }
 }
 
-/// The proof that a post the portal took gave a session: a read of the payment
-/// history, and a session cookie. Without it what came of the password is unknown.
+/// The proof that a post the portal took gave a session: a session cookie, and a read of
+/// the payment history that the portal does not send back to sign-in. Only that bounce,
+/// or no cookie, leaves what came of the password unknown. A read that fails otherwise
+/// (no connection, a 5xx) says nothing of it: the session is kept, nothing is recorded,
+/// and the next read decides.
 fn prove(portal: &Portal) -> Result<(), pk_cli_auth::password_guard::Unsigned> {
     use pk_cli_auth::password_guard::Unsigned;
     let why = Why::OutcomeUnknown;
@@ -386,7 +389,11 @@ fn prove(portal: &Portal) -> Result<(), pk_cli_auth::password_guard::Unsigned> {
         ));
         Unsigned::because(why, e.because(why.reason()))
     };
-    portal.get_text(HISTORY_PAGE).map_err(unknown)?;
+    if let Err(e) = portal.get_text(HISTORY_PAGE) {
+        if e.is_auth() {
+            return Err(unknown(e));
+        }
+    }
     match portal.session_bundle() {
         Some(_) => Ok(()),
         None => Err(unknown(CliError::Upstream(

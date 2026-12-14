@@ -70,7 +70,10 @@ is kept beside the password. After the portal refuses it, says the account is
 locked, or asks for a new password, every later command stops before it sends
 anything (exit 3; `password_refused`, `account_locked` or `password_needs_person`
 as the JSON error's `reason`), since each failed sign-in counts toward the
-account's lock. A try with no answer allows one more after 15 minutes. Then:
+account's lock. A try with no answer allows one more after 15 minutes. A taken
+password whose new session the portal sends straight back to sign-in counts as no
+answer; a check after it that fails any other way (no connection, a 5xx) keeps the
+session and records nothing. Then:
 
 ```console
 $ wabhoa auth status --profile home                 # shows password_block

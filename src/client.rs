@@ -373,7 +373,11 @@ fn judge(status: u16, message: Option<&str>) -> Judged {
         200..=299 => Judged::SignedIn,
         401 => {
             let said = message.unwrap_or("").to_lowercase();
-            if said.contains("lock") {
+            // A word of its own: "blocked", "unlocked" or "clock" is no lock.
+            let locked = said
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == "lock" || word == "locked");
+            if locked {
                 Judged::Why(Why::Locked)
             } else if said.contains("expired") || said.contains("reset your password") {
                 Judged::Why(Why::NeedsPerson)
@@ -737,6 +741,14 @@ mod tests {
         let expired = Some("Your password has expired");
         assert_eq!(judge(401, expired), Judged::Why(Why::NeedsPerson));
         assert_eq!(judge(401, Some("account locked")), Judged::Why(Why::Locked));
+        assert_eq!(
+            judge(401, Some("Account lock in place")),
+            Judged::Why(Why::Locked)
+        );
+        // Only the word: these are refusals.
+        for said in ["Requests are blocked", "Account unlocked", "Clock skew"] {
+            assert_eq!(judge(401, Some(said)), Judged::Why(Why::Refused), "{said}");
+        }
         assert_eq!(
             judge(401, Some("something else")),
             Judged::Why(Why::Refused)

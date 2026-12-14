@@ -1,6 +1,16 @@
 # Changelog
 
-## v0.4.0 — unreleased
+## v0.4.1 — unreleased
+
+- After a login the portal took, only a read it sends back to sign-in leaves what came of the
+  password unknown. A check that fails otherwise (no connection, a 5xx) no longer records
+  `password_outcome_unknown`, which held the password back for 15 minutes: the session is kept, and
+  the next read decides.
+- A `401`'s message counts as a lock only for the word "lock" or "locked" on its own. "Blocked",
+  "unlocked" or "clock" in it was read as a lock and named the wrong remedy (unlock the account);
+  it is a refusal now.
+
+## v0.4.0
 
 **Breaking**
 

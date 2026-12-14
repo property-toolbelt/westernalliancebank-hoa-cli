@@ -33,6 +33,8 @@ struct Seen {
     refused_reads: usize,
     /// The password is answered once this many reads were refused.
     hold_until_refused: usize,
+    /// Signed-in reads answer 503: the portal is down past its sign-in.
+    reads_down: bool,
 }
 
 struct Portal {
@@ -155,6 +157,7 @@ fn serve(mut stream: TcpStream, answer: Answer, live: &Mutex<String>, seen: &Mut
                 Answer::Busy => status = "503 Service Unavailable",
             }
         }
+        _ if signed_in && seen.lock().unwrap().reads_down => status = "503 Service Unavailable",
         _ if signed_in => text = "<html><table><tr><td>dummy</td></tr></table></html>".into(),
         _ => {
             seen.lock().unwrap().refused_reads += 1;
@@ -315,6 +318,26 @@ fn the_adopted_sign_in_stays_where_the_release_before_finds_it() {
     assert!(session.contains("ss-id=live1"), "{session}");
     assert_eq!(home.read().0, 0);
     assert_eq!(portal.sent(), 1, "the second read used the stored session");
+}
+
+/// A proof read after a taken post that fails with a 503 says nothing of the password:
+/// the session is kept, nothing is recorded, and the next read uses it.
+#[test]
+fn a_failed_check_after_the_post_records_nothing() {
+    let portal = Portal::start(Answer::Session);
+    let home = Home::adopted(&portal);
+    portal.seen.lock().unwrap().reads_down = true;
+    let (code, reason) = home.read();
+    assert_eq!((code, reason.as_str()), (5, ""));
+    assert_eq!(portal.sent(), 1);
+    let out = home
+        .wabhoa(&["--profile", "home", "--json", "auth", "status"])
+        .success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert!(v["password_block"].is_null(), "{v}");
+    portal.seen.lock().unwrap().reads_down = false;
+    assert_eq!(home.read(), (0, String::new()));
+    assert_eq!(portal.sent(), 1, "the stored session was used");
 }
 
 /// Each answer to the password, the reason a later command stops with, and how often the
