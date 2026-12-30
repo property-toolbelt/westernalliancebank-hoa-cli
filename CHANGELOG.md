@@ -1,6 +1,12 @@
 # Changelog
 
-## v0.4.1 — unreleased
+## v0.4.2 — unreleased
+
+- Built on cli-common v0.60.0: `self-update` re-signs with the Apple Development identity when
+  the keychain has one, else `pk-cli-codesign`, and keeps the code identifier `wabhoa`. It used
+  to put every update back on `pk-cli-codesign`, so each update raised the keychain dialog again.
+
+## v0.4.1 — 2026-12-14
 
 - After a login the portal took, only a read it sends back to sign-in leaves what came of the
   password unknown. A check that fails otherwise (no connection, a 5xx) no longer records
